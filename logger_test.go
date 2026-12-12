@@ -870,6 +870,49 @@ func TestLogger_StringDoesNotLeakAPIKey(t *testing.T) {
 
 // --- concurrency ---
 
+// TestSendBatch_3xxIsPermanent verifies that 3xx responses are treated as
+// permanent errors. Since CheckRedirect is set to return ErrUseLastResponse,
+// the client never follows redirects; retrying the same batch would always
+// receive the same redirect, so we must drop rather than re-prepend.
+func TestSendBatch_3xxIsPermanent(t *testing.T) {
+	for _, code := range []int{http.StatusMovedPermanently, http.StatusFound, http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		code := code
+		t.Run(fmt.Sprintf("HTTP_%d", code), func(t *testing.T) {
+			var calls int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				atomic.AddInt32(&calls, 1)
+				w.Header().Set("Location", "https://example.com/v1/logs/batch")
+				w.WriteHeader(code)
+			}))
+			defer srv.Close()
+
+			var buf strings.Builder
+			l, err := New(Config{
+				APIKey:        "key",
+				Endpoint:      srv.URL,
+				BatchSize:     100,
+				FlushInterval: 10 * time.Second,
+				Logger:        log.New(&buf, "", 0),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(l.Shutdown)
+
+			l.Info("should be dropped", nil)
+			l.Flush()
+			l.Flush() // must NOT re-send
+
+			if n := atomic.LoadInt32(&calls); n != 1 {
+				t.Errorf("HTTP %d: expected exactly 1 request (batch dropped, not retried), got %d", code, n)
+			}
+			if !strings.Contains(buf.String(), "dropping") {
+				t.Errorf("HTTP %d: expected 'dropping' diagnostic, got: %q", code, buf.String())
+			}
+		})
+	}
+}
+
 // TestSendBatch_4xxIsPermanent verifies that HTTP 4xx responses (except 429)
 // are treated as permanent errors: the batch is dropped rather than
 // re-prepended, so subsequent Flush calls do not re-send the same entries.
@@ -1362,5 +1405,218 @@ func TestFlush_ConcurrentWithShutdown(t *testing.T) {
 
 	if n := atomic.LoadInt32(count); n != numEntries {
 		t.Errorf("expected all %d entries delivered, got %d", numEntries, n)
+	}
+}
+
+// --- security: redirect handling ---
+
+// TestSendBatch_RedirectNotFollowed verifies that the HTTP client does NOT
+// follow server-issued redirects. Following a redirect could silently forward
+// the x-api-key header to an unintended host, because Go strips Authorization
+// on cross-host redirects but does not strip arbitrary custom headers.
+func TestSendBatch_RedirectNotFollowed(t *testing.T) {
+	var redirectHits, finalHits int32
+
+	// finalSrv is a second server that must never receive the API key.
+	finalSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&finalHits, 1)
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer finalSrv.Close()
+
+	// redirectSrv responds with a 302 pointing at finalSrv.
+	redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&redirectHits, 1)
+		http.Redirect(w, r, finalSrv.URL+"/v1/logs/batch", http.StatusFound)
+	}))
+	defer redirectSrv.Close()
+
+	var buf strings.Builder
+	l, err := New(Config{
+		APIKey:        "key",
+		Endpoint:      redirectSrv.URL,
+		BatchSize:     100,
+		FlushInterval: 10 * time.Second,
+		Logger:        log.New(&buf, "", 0),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(l.Shutdown)
+
+	l.Info("test", nil)
+	l.Flush()
+
+	if n := atomic.LoadInt32(&redirectHits); n != 1 {
+		t.Errorf("expected exactly 1 hit on redirect server, got %d", n)
+	}
+	if n := atomic.LoadInt32(&finalHits); n != 0 {
+		t.Errorf("redirect must not be followed: final server should have 0 hits, got %d", n)
+	}
+	// 302 is a 3xx — not a 4xx permanent error — so the batch is re-prepended,
+	// not dropped. We just need to confirm the redirect was not followed.
+}
+
+// TestShutdown_ContextCancelledNotLogged verifies that when Shutdown() cancels
+// the in-flight context, the resulting context.Canceled error from the HTTP
+// transport is NOT logged as "send failed". The entry is silently re-prepended
+// and delivered by the final background-context flush inside Shutdown().
+func TestShutdown_ContextCancelledNotLogged(t *testing.T) {
+	// Server blocks until released, ensuring that the HTTP request is in-flight
+	// when Shutdown() cancels the context.
+	block := make(chan struct{})
+	var received int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-block:
+		case <-r.Context().Done():
+			return
+		}
+		atomic.AddInt32(&received, 1)
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer srv.Close()
+
+	var buf strings.Builder
+	l, err := New(Config{
+		APIKey:        "key",
+		Endpoint:      srv.URL,
+		BatchSize:     100,
+		FlushInterval: 10 * time.Second,
+		Logger:        log.New(&buf, "", 0),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	l.Info("msg", nil)
+	buf.Reset()
+
+	// Start a flush so an HTTP request is in-flight, then cancel via Shutdown.
+	// Shutdown cancels l.ctx (causing context.Canceled) and then performs a
+	// final flush with context.Background() that unblocks once we close block.
+	shutdownDone := make(chan struct{})
+	go func() {
+		defer close(shutdownDone)
+		// Brief delay so the flush goroutine can start its HTTP round-trip.
+		time.Sleep(10 * time.Millisecond)
+		close(block)    // unblock the server for the final flush
+		l.Shutdown()
+	}()
+
+	l.Flush() // may get context.Canceled or succeed; either is fine
+	<-shutdownDone
+
+	if strings.Contains(buf.String(), "send failed") {
+		t.Errorf("context.Canceled must not produce 'send failed' log, got: %q", buf.String())
+	}
+}
+
+// --- multi-batch all-permanent ---
+
+// TestFlush_AllBatchesPermanent verifies that when every batch in a flush
+// returns a permanent error (401), all entries are dropped, the queue is
+// empty afterwards, and a second Flush makes no additional HTTP calls.
+// This exercises the continue path through the entire flush loop — a scenario
+// not covered by the single-batch permanent tests.
+func TestFlush_AllBatchesPermanent(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&calls, 1)
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+
+	var buf strings.Builder
+	l, err := New(Config{
+		APIKey:        "key",
+		Endpoint:      srv.URL,
+		BatchSize:     100,
+		FlushInterval: 10 * time.Second,
+		Logger:        log.New(&buf, "", 0),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(l.Shutdown)
+
+	// 250 entries → 3 batches (100 + 100 + 50), all permanent.
+	l.mu.Lock()
+	for i := 0; i < 250; i++ {
+		l.queue = append(l.queue, LogEntry{Level: LevelInfo, Message: fmt.Sprintf("msg-%d", i)})
+	}
+	l.mu.Unlock()
+
+	l.Flush()
+
+	// All 3 batches dropped — queue must be empty.
+	l.mu.Lock()
+	qLen := len(l.queue)
+	l.mu.Unlock()
+	if qLen != 0 {
+		t.Errorf("queue should be empty after all-permanent flush, got %d entries", qLen)
+	}
+	if n := atomic.LoadInt32(&calls); n != 3 {
+		t.Errorf("expected exactly 3 HTTP calls (one per batch), got %d", n)
+	}
+
+	// Second flush must make no additional HTTP calls — nothing was re-prepended.
+	l.Flush()
+	if n := atomic.LoadInt32(&calls); n != 3 {
+		t.Errorf("after second flush, call count should still be 3 (no retry), got %d", n)
+	}
+	if !strings.Contains(buf.String(), "dropping") {
+		t.Errorf("expected 'dropping' diagnostic for each permanent batch, got: %q", buf.String())
+	}
+}
+
+// --- MaxQueueSize=1 boundary ---
+
+// TestMaxQueueSize_One verifies correct behaviour with the minimum meaningful
+// queue size: every new enqueue evicts the previous entry, so only the most
+// recent entry is ever sent.
+func TestMaxQueueSize_One(t *testing.T) {
+	var received []map[string]any
+	var mu sync.Mutex
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string][]map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode body: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		received = append(received, body["logs"]...)
+		mu.Unlock()
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer srv.Close()
+
+	l, err := New(Config{
+		APIKey:        "key",
+		Endpoint:      srv.URL,
+		BatchSize:     maxBatchSize, // prevent batch-triggered flushes
+		FlushInterval: 10 * time.Second,
+		MaxQueueSize:  1,
+		Logger:        log.New(io.Discard, "", 0),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Shutdown()
+
+	l.Info("first", nil)
+	l.Info("second", nil)  // evicts "first"
+	l.Info("third", nil)   // evicts "second"
+	l.Flush()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(received) != 1 {
+		t.Fatalf("MaxQueueSize=1: expected exactly 1 entry sent (most recent), got %d", len(received))
+	}
+	if msg, _ := received[0]["message"].(string); msg != "third" {
+		t.Errorf("MaxQueueSize=1: expected most recent entry 'third', got %q", msg)
 	}
 }

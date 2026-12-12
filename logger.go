@@ -34,9 +34,11 @@ const (
 )
 
 // errPermanent marks errors from which recovery is impossible: JSON marshal
-// failures, malformed request construction, and HTTP 4xx responses (except
-// 429 Too Many Requests). flush() logs and drops batches carrying this
-// sentinel rather than re-prepending them, preventing an infinite retry loop.
+// failures, malformed request construction, HTTP 3xx responses (since redirects
+// are disabled, they always indicate a misconfigured endpoint), and HTTP 4xx
+// responses (except 429 Too Many Requests). flush() logs and drops batches
+// carrying this sentinel rather than re-prepending them, preventing an
+// infinite retry loop.
 var errPermanent = errors.New("permanent failure")
 
 type Logger struct {
@@ -130,6 +132,13 @@ func New(cfg Config) (*Logger, error) {
 		cancel:       cancel,
 		client: &http.Client{
 			Timeout: cfg.Timeout,
+			// Never follow redirects. The Logira ingest endpoint does not
+			// redirect, and following one could silently forward x-api-key to
+			// an unintended host (Go strips Authorization on cross-host
+			// redirects but does NOT strip arbitrary custom headers).
+			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
 			Transport: &http.Transport{
 				TLSClientConfig:   &tls.Config{MinVersion: tls.VersionTLS12},
 				ForceAttemptHTTP2: true,
@@ -242,7 +251,15 @@ func (l *Logger) flush(ctx context.Context) {
 			var droppedCount int
 			if len(l.queue) > l.maxQueueSize {
 				droppedCount = len(l.queue) - l.maxQueueSize
-				l.queue = l.queue[len(l.queue)-l.maxQueueSize:]
+				// Zero the about-to-be-trimmed slots before advancing the slice.
+				// append(failed, l.queue...) allocated a fresh backing array; without
+				// zeroing, the Metadata map and CreatedAt pointer in each dropped slot
+				// stay live in that array until the next flush reallocates — the same
+				// memory-retention issue that enqueue()'s eviction path already fixes.
+				for j := 0; j < droppedCount; j++ {
+					l.queue[j] = LogEntry{}
+				}
+				l.queue = l.queue[droppedCount:]
 			}
 			l.mu.Unlock()
 			if droppedCount > 0 {
@@ -428,10 +445,16 @@ func (l *Logger) sendBatch(ctx context.Context, batch []LogEntry) error {
 		} else {
 			statusMsg = fmt.Sprintf("HTTP %d", resp.StatusCode)
 		}
-		// 4xx errors (except 429 Too Many Requests) are permanent client errors:
-		// retrying will never succeed. Wrap as errPermanent so flush() drops the
-		// batch instead of re-prepending it and looping forever.
-		if resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != http.StatusTooManyRequests {
+		// 3xx: redirects are disabled (CheckRedirect returns ErrUseLastResponse),
+		// so a redirect response means the endpoint is permanently misconfigured.
+		// Retrying always gets the same redirect — treat as permanent so flush()
+		// drops the batch instead of re-prepending it and looping forever.
+		//
+		// 4xx (except 429 Too Many Requests): permanent client errors that
+		// retrying cannot fix.
+		isPermanent := (resp.StatusCode >= 300 && resp.StatusCode < 400) ||
+			(resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != http.StatusTooManyRequests)
+		if isPermanent {
 			return fmt.Errorf("%w: %s", errPermanent, statusMsg)
 		}
 		return errors.New(statusMsg)
