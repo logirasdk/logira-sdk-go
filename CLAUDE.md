@@ -4,8 +4,8 @@ Go client library for the Logira logging API.
 
 ## Package
 
-- Module: `github.com/logira/logira-sdk-go`
-- Import: `import logira "github.com/logira/logira-sdk-go"`
+- Module: `github.com/logirasdk/logira-sdk-go`
+- Import: `import logira "github.com/logirasdk/logira-sdk-go"`
 - Go version: 1.21+
 
 ## Commands
