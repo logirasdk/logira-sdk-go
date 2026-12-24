@@ -20,7 +20,7 @@ go run scripts/consume-test/main.go       # send 80 test logs across 4 services
 ```
 logger.go           # Logger struct, New(), Info/Warn/Error/Debug/Custom(), flush(), Shutdown()
 types.go            # Config struct, LogEntry struct, LogLevel constants
-logger_test.go      # 56 unit tests; all tests silence SDK logs via log.New(io.Discard, "", 0)
+logger_test.go      # 47 unit tests; all tests silence SDK logs via log.New(io.Discard, "", 0)
 scripts/
   consume-test/
     main.go         # 80 logs across 4 services
@@ -61,7 +61,7 @@ example/
 | `FlushInterval` | 5s | Must be > 0 |
 | `MaxQueueSize` | 10,000 | Clamped to [1, 1,000,000] |
 | `Timeout` | 10s | Per-request HTTP timeout |
-| `Endpoint` | `https://api.logira.com` | Must be a valid http/https URL; trailing slashes are stripped; do NOT include `/v1` — the SDK appends `/v1/logs/batch` itself, so including it produces `/v1/v1/logs/batch` |
+| `Endpoint` | `https://api.logirasdk.com` | Must be a valid http/https URL; trailing slashes are stripped; do NOT include `/v1` — the SDK appends `/v1/logs/batch` itself, so including it produces `/v1/v1/logs/batch` |
 | `Environment` | `""` → `APP_ENV` env var | Falls back to `APP_ENV` when empty |
 
 ## Gotchas

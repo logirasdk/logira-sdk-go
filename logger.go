@@ -1,3 +1,14 @@
+// Package logira provides a client library for the Logira structured logging API.
+// It buffers log entries in memory and flushes them in batches over HTTP.
+//
+// Quick start:
+//
+//	logger, err := logira.New(logira.Config{APIKey: os.Getenv("LOGIRA_API_KEY")})
+//	if err != nil {
+//		log.Fatal(err)
+//	}
+//	defer logger.Shutdown()
+//	logger.Info("Server started", map[string]any{"port": 8080})
 package logira
 
 import (
@@ -82,7 +93,7 @@ func New(cfg Config) (*Logger, error) {
 		cfg.Logger = log.Default()
 	}
 	if cfg.Endpoint == "" {
-		cfg.Endpoint = "https://api.logira.com"
+		cfg.Endpoint = "https://api.logirasdk.com"
 	}
 	if u, err := url.ParseRequestURI(cfg.Endpoint); err != nil {
 		return nil, fmt.Errorf("logira: invalid Endpoint %q: %w", cfg.Endpoint, err)
@@ -169,22 +180,27 @@ func (l *Logger) String() string {
 	return fmt.Sprintf("logira.Logger{endpoint: %q, service: %q}", l.endpoint, l.service)
 }
 
+// Info enqueues an info-level log entry.
 func (l *Logger) Info(message string, metadata map[string]any, traceID ...string) {
 	l.enqueue(LevelInfo, message, metadata, traceID...)
 }
 
+// Warn enqueues a warn-level log entry.
 func (l *Logger) Warn(message string, metadata map[string]any, traceID ...string) {
 	l.enqueue(LevelWarn, message, metadata, traceID...)
 }
 
+// Error enqueues an error-level log entry.
 func (l *Logger) Error(message string, metadata map[string]any, traceID ...string) {
 	l.enqueue(LevelError, message, metadata, traceID...)
 }
 
+// Debug enqueues a debug-level log entry.
 func (l *Logger) Debug(message string, metadata map[string]any, traceID ...string) {
 	l.enqueue(LevelDebug, message, metadata, traceID...)
 }
 
+// Custom enqueues a log entry with an arbitrary level string.
 func (l *Logger) Custom(level LogLevel, message string, metadata map[string]any, traceID ...string) {
 	l.enqueue(level, message, metadata, traceID...)
 }

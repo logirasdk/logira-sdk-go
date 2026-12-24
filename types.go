@@ -5,8 +5,10 @@ import (
 	"time"
 )
 
+// LogLevel is the severity of a log entry.
 type LogLevel string
 
+// Log level constants for use with Info, Warn, Error, Debug, and Custom.
 const (
 	LevelInfo  LogLevel = "info"
 	LevelWarn  LogLevel = "warn"
@@ -14,11 +16,12 @@ const (
 	LevelDebug LogLevel = "debug"
 )
 
+// Config holds the settings for creating a Logger.
 type Config struct {
 	// APIKey authenticates every request to the Logira ingest API. Required.
 	APIKey string
 	// Endpoint is the base URL of the Logira API. Defaults to
-	// "https://api.logira.com". Must be a valid HTTP/HTTPS URL; New() returns
+	// "https://api.logirasdk.com". Must be a valid HTTP/HTTPS URL; New() returns
 	// an error if it cannot be parsed.
 	//
 	// Do NOT include a path prefix such as /v1 — the SDK appends
@@ -52,6 +55,9 @@ type Config struct {
 	Logger *log.Logger
 }
 
+// LogEntry represents a single log message sent to the Logira API.
+// Most callers do not construct LogEntry values directly — use the logger
+// methods (Info, Warn, Error, Debug, Custom) instead.
 type LogEntry struct {
 	Level       LogLevel       `json:"level"`
 	Message     string         `json:"message"`
